@@ -35,6 +35,14 @@ const vendorSchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    remainingPayment: {
+      type: Number,
+      default: 0,
+    },
+    extraAmount: {
+      type: Number,
+      default: 0,
+    },
     status: {
       type: String,
       enum: Object.values(STATUS),

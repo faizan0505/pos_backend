@@ -233,7 +233,7 @@ const getAllPRs = async (query) => {
 
 const getPRById = async (id) => {
   const pr = await PURCHASE_RECEIPT_MODEL.findOne({ _id: id, isDeleted: false })
-    .populate("vendorId", "name companyName mobile email")
+    .populate("vendorId", "name companyName mobile email remainingPayment extraAmount")
     .populate("poId", "poNumber")
     .lean();
   if (!pr) throw { statusCode: 404, message: "Purchase receipt not found", isOperational: true };
@@ -243,9 +243,80 @@ const getPRById = async (id) => {
     .populate("variantId", "sku barcode")
     .lean();
     
-  const disbursements = await DISBURSEMENT_MODEL.find({ prId: id, isDeleted: false }).lean();
+  const disbursements = await DISBURSEMENT_MODEL.find({ 
+    $or: [{ prId: id }, { "prsSettled.prId": id }],
+    isDeleted: false 
+  }).lean();
   return { ...pr, items, disbursements };
 };
+
+// ─── Helper: FIFO settle vendor's pending PRs with available extraAmount ──────
+
+/**
+ * Picks oldest pending/partialPaid PRs (up to 5) for a vendor and applies
+ * the given availableExtra against them in FIFO order.
+ *
+ * @returns {{ prsSettled: Array, remainingExtra: Number }}
+ */
+const _settleVendorPendingPRs = async (vendorId, availableExtra, session) => {
+  if (availableExtra <= 0) return { prsSettled: [], remainingExtra: 0 };
+
+  // Fetch up to 5 oldest pending/partialPaid PRs (FIFO = oldest first)
+  const pendingPRs = await PURCHASE_RECEIPT_MODEL.find({
+    vendorId,
+    paymentStatus: { $in: ["pending", "partialPaid"] },
+    isDeleted: false,
+  })
+    .sort({ createdAt: 1 }) // oldest first
+    .limit(5)
+    .session(session);
+
+  const prsSettled = [];
+  let remaining = availableExtra;
+
+  for (const pr of pendingPRs) {
+    if (remaining <= 0) break;
+
+    const canSettle = Math.min(remaining, pr.remainingAmount);
+    if (canSettle <= 0) continue;
+
+    pr.paidAmount += canSettle;
+    pr.remainingAmount -= canSettle;
+    remaining -= canSettle;
+
+    if (pr.remainingAmount <= 0) {
+      pr.remainingAmount = 0;
+      pr.paymentStatus = "paid";
+    } else {
+      pr.paymentStatus = "partialPaid";
+    }
+
+    await pr.save({ session });
+
+    // Also sync the linked PO payment if present
+    if (pr.poId) {
+      const linkedPO = await PURCHASE_ORDER_MODEL.findById(pr.poId).session(session);
+      if (linkedPO) {
+        linkedPO.paidAmount += canSettle;
+        linkedPO.remainingAmount = Math.max(0, linkedPO.totalAmount - linkedPO.paidAmount);
+        if (linkedPO.paidAmount >= linkedPO.totalAmount) linkedPO.paymentStatus = "paid";
+        else if (linkedPO.paidAmount > 0) linkedPO.paymentStatus = "partialPaid";
+        else linkedPO.paymentStatus = "pending";
+        await linkedPO.save({ session });
+      }
+    }
+
+    prsSettled.push({
+      prId: pr._id,
+      prNumber: pr.prNumber,
+      settledAmount: canSettle,
+    });
+  }
+
+  return { prsSettled, remainingExtra: remaining };
+};
+
+// ─── Create PR ────────────────────────────────────────────────────────────────
 
 const createPR = async (body) => {
   const session = await mongoose.startSession();
@@ -267,18 +338,55 @@ const createPR = async (body) => {
     const freightCharges = Number(body.freightCharges) || 0;
     grandTotal += freightCharges;
 
-    const paidAmount = body.paidAmount || 0;
-    const remainingAmount = grandTotal - paidAmount;
+    const paidAmount = Number(body.paidAmount) || 0;
+    const appliedAdvance = Number(body.appliedAdvance) || 0;
+
+    const vendor = await VENDOR_MODEL.findById(body.vendorId).session(session);
+    if (!vendor) throw { statusCode: 404, message: "Vendor not found", isOperational: true };
+
+    // ── Guard: appliedAdvance must not exceed vendor's extraAmount ─────────────
+    if (appliedAdvance > (vendor.extraAmount || 0)) {
+      throw {
+        statusCode: 400,
+        message: `Applied advance (₹${appliedAdvance}) cannot exceed vendor's available advance credit (₹${vendor.extraAmount}).`,
+        isOperational: true,
+      };
+    }
+
+    // Calculate how much gets applied to the current PR
+    // Total credit to current PR = paidAmount + appliedAdvance
+    // If they paid more than grandTotal, the excess paidAmount goes to clear old outstanding dues.
+    let currentPrPaid = paidAmount + appliedAdvance;
+    let excessPayment = 0;
+
+    if (currentPrPaid > grandTotal) {
+      excessPayment = currentPrPaid - grandTotal;
+      
+      // The excess must only come from the cash paidAmount, not the appliedAdvance
+      // And must not exceed vendor's outstanding remainingPayment
+      const maxAllowedOverpayment = vendor.remainingPayment || 0;
+      if (excessPayment > maxAllowedOverpayment) {
+        throw {
+          statusCode: 400,
+          message: `Total payment (₹${currentPrPaid}) exceeds the grand total (₹${grandTotal}) by ₹${excessPayment}. You can only pay up to ₹${maxAllowedOverpayment} extra to clear outstanding dues.`,
+          isOperational: true,
+        };
+      }
+      
+      currentPrPaid = grandTotal;
+    }
+
+    const remainingAmount = grandTotal - currentPrPaid;
     let paymentStatus = "pending";
-    if (paidAmount >= grandTotal) paymentStatus = "paid";
-    else if (paidAmount > 0) paymentStatus = "partialPaid";
+    if (currentPrPaid >= grandTotal) paymentStatus = "paid";
+    else if (currentPrPaid > 0) paymentStatus = "partialPaid";
 
     const [pr] = await PURCHASE_RECEIPT_MODEL.create(
       [{
         vendorId: body.vendorId, poId: body.poId, vendorPhone: body.vendorPhone,
         alternateNumber: body.alternateNumber, prNumber, receivedDate: body.receivedDate,
         totalAmount, discount: body.discount || 0, discountType: body.discountType || "flat",
-        freightCharges, grandTotal, paidAmount, remainingAmount, paymentStatus, note: body.note, status: "received",
+        freightCharges, grandTotal, paidAmount: currentPrPaid, remainingAmount, paymentStatus, note: body.note, status: "received",
         created_by: body.created_by, last_updated_by: body.last_updated_by
       }],
       { session }
@@ -287,23 +395,7 @@ const createPR = async (body) => {
     const prItems = body.items.map((item) => ({ ...item, prId: pr._id, created_by: body.created_by, last_updated_by: body.last_updated_by }));
     await PURCHASE_RECEIPT_ITEM_MODEL.insertMany(prItems, { session });
 
-    // Handle Disbursement
-    let disbursementAmount = paidAmount;
-    // "baaki disbursement me ni aayega ye amount" - cap disbursement to the amount without freight, or just exclude freight from disbursement if paidAmount covers everything
-    // We will just assume disbursement is for the vendor only.
-    if (paidAmount > (grandTotal - freightCharges)) {
-       disbursementAmount = grandTotal - freightCharges;
-    }
-
-    if (disbursementAmount > 0) {
-      await DISBURSEMENT_MODEL.create([{
-        vendorId: body.vendorId, prId: pr._id, poId: body.poId, prNumber,
-        amount: disbursementAmount, paymentMethod: body.paymentMethod || "cash",
-        note: `Disbursement for PR ${prNumber}`, created_by: body.created_by, last_updated_by: body.last_updated_by
-      }], { session });
-    }
-
-    // Update PO logic
+    // ── Update PO logic ───────────────────────────────────────────────────────
     if (body.poId) {
       const po = await PURCHASE_ORDER_MODEL.findById(body.poId).session(session);
       if (po) {
@@ -326,8 +418,8 @@ const createPR = async (body) => {
         }
         po.fulfillmentStatus = allReceived ? "fulfilled" : (anyReceived ? "partial" : "pending");
         
-        po.paidAmount += paidAmount;
-        po.remainingAmount = po.totalAmount - po.paidAmount;
+        po.paidAmount += currentPrPaid;
+        po.remainingAmount = Math.max(0, po.totalAmount - po.paidAmount);
         if (po.paidAmount >= po.totalAmount) po.paymentStatus = "paid";
         else if (po.paidAmount > 0) po.paymentStatus = "partialPaid";
         else po.paymentStatus = "pending";
@@ -336,13 +428,83 @@ const createPR = async (body) => {
       }
     }
 
-    // Update stock for each variant
+    // ── Update stock for each variant ─────────────────────────────────────────
     for (const item of body.items) {
       await VARIANT_MODEL.findByIdAndUpdate(
         item.variantId,
         { $inc: { currentStock: item.quantity }, purchasePrice: item.receivedPrice },
         { session }
       );
+    }
+
+    // ── Vendor balance management ─────────────────────────────────────────────
+    // Deduct applied advance from vendor
+    if (appliedAdvance > 0) {
+      vendor.extraAmount = Math.max(0, (vendor.extraAmount || 0) - appliedAdvance);
+    }
+
+    // This PR adds to vendor's remaining if underpaid
+    if (remainingAmount > 0) {
+      vendor.remainingPayment = (vendor.remainingPayment || 0) + remainingAmount;
+    }
+
+    // We start tracking the settled PRs list for the disbursement record
+    let disbursementPrsSettled = [];
+    if (currentPrPaid > 0) {
+      disbursementPrsSettled.push({
+        prId: pr._id,
+        prNumber: pr.prNumber,
+        settledAmount: currentPrPaid,
+      });
+    }
+
+    // If there was excess payment, run FIFO settlement on old pending PRs using it
+    if (excessPayment > 0) {
+      const { prsSettled: fifoSettled } = await _settleVendorPendingPRs(
+        body.vendorId,
+        excessPayment,
+        session
+      );
+      vendor.remainingPayment = Math.max(0, (vendor.remainingPayment || 0) - excessPayment);
+      disbursementPrsSettled = [...disbursementPrsSettled, ...fifoSettled];
+    }
+
+    // Check if vendor has any remaining extraAmount from previous advance payments → auto-apply to settle pending PRs
+    if ((vendor.extraAmount || 0) > 0) {
+      const { prsSettled: fifoSettled, remainingExtra } = await _settleVendorPendingPRs(
+        body.vendorId,
+        vendor.extraAmount,
+        session
+      );
+      vendor.extraAmount = remainingExtra;
+
+      const fifoTotalSettled = fifoSettled.reduce((sum, s) => sum + s.settledAmount, 0);
+      vendor.remainingPayment = Math.max(0, (vendor.remainingPayment || 0) - fifoTotalSettled);
+
+      // Merge newly settled PRs into disbursement list
+      const otherSettled = fifoSettled.filter(s => s.prId.toString() !== pr._id.toString());
+      disbursementPrsSettled = [...disbursementPrsSettled, ...otherSettled];
+    }
+
+    await vendor.save({ session });
+
+    // ── Create Disbursement record if any payment happened ────────────────────
+    const totalDisbursed = disbursementPrsSettled.reduce((sum, s) => sum + s.settledAmount, 0);
+    if (totalDisbursed > 0) {
+      await DISBURSEMENT_MODEL.create([{
+        vendorId: body.vendorId,
+        prId: pr._id,
+        poId: body.poId,
+        prNumber,
+        prsSettled: disbursementPrsSettled,
+        disbursementType: "pr_payment",
+        amount: totalDisbursed,
+        paymentMethod: (body.paymentMethod || "CASH").toUpperCase(),
+        paymentDate: body.receivedDate || new Date(),
+        note: `Payment on PR creation — ${prNumber}`,
+        created_by: body.created_by,
+        last_updated_by: body.last_updated_by,
+      }], { session });
     }
 
     await session.commitTransaction();
@@ -356,12 +518,13 @@ const createPR = async (body) => {
 };
 
 
-// ─── Disbursements ────────────────────────────────────────────────────────
+// ─── Disbursements ─────────────────────────────────────────────────────────────
 
 const getAllDisbursements = async (query) => {
   const { page, limit, skip } = parsePagination(query);
   const filter = { isDeleted: false };
   if (query.vendorId) filter.vendorId = query.vendorId;
+  if (query.disbursementType) filter.disbursementType = query.disbursementType;
 
   if (query.search) {
     const vendors = await VENDOR_MODEL.find({
@@ -399,5 +562,108 @@ const getAllDisbursements = async (query) => {
   return { data, meta: getPaginationMeta(total, page, limit) };
 };
 
-module.exports = { getAllPOs, getPOById, createPO, updatePO, deletePO, getAllPRs, getPRById, createPR, getAllDisbursements };
+/**
+ * Manual disbursement creation.
+ * - Applies amount to reduce vendor.remainingPayment first
+ * - Leftover becomes vendor.extraAmount
+ * - Runs FIFO settlement on pending PRs with extraAmount
+ * - Creates a disbursement record
+ */
+const createDisbursement = async (body) => {
+  const session = await mongoose.startSession();
+  session.startTransaction();
+  try {
+    const vendor = await VENDOR_MODEL.findById(body.vendorId).session(session);
+    if (!vendor) throw { statusCode: 404, message: "Vendor not found", isOperational: true };
 
+    let incomingAmount = Number(body.amount);
+
+    // Step 1: Reduce vendor's remainingPayment first
+    const currentRemaining = vendor.remainingPayment || 0;
+    const amountTowardsDues = Math.min(incomingAmount, currentRemaining);
+    vendor.remainingPayment = Math.max(0, currentRemaining - incomingAmount);
+    
+    // Step 2: Any leftover becomes extra/advance
+    const leftover = incomingAmount - amountTowardsDues;
+    vendor.extraAmount = (vendor.extraAmount || 0) + leftover;
+
+    // Step 3: FIFO settle pending PRs using available extraAmount
+    let prsSettled = [];
+    if (vendor.extraAmount > 0) {
+      const { prsSettled: fifoSettled, remainingExtra } = await _settleVendorPendingPRs(
+        body.vendorId,
+        vendor.extraAmount,
+        session
+      );
+      vendor.extraAmount = remainingExtra;
+      prsSettled = fifoSettled;
+    }
+
+    await vendor.save({ session });
+
+    // Step 4: Create disbursement record
+    const [disbursement] = await DISBURSEMENT_MODEL.create([{
+      vendorId: body.vendorId,
+      prsSettled,
+      disbursementType: prsSettled.length > 0 ? "manual" : "advance",
+      amount: incomingAmount,
+      paymentMethod: body.paymentMethod.toUpperCase(),
+      paymentDate: body.paymentDate || new Date(),
+      transactionReference: body.transactionReference,
+      note: body.note,
+      created_by: body.created_by,
+      last_updated_by: body.last_updated_by,
+    }], { session });
+
+    await session.commitTransaction();
+    return {
+      disbursement,
+      vendorBalance: {
+        remainingPayment: vendor.remainingPayment,
+        extraAmount: vendor.extraAmount,
+      },
+      prsSettled,
+    };
+  } catch (err) {
+    await session.abortTransaction();
+    throw err;
+  } finally {
+    session.endSession();
+  }
+};
+
+/**
+ * Returns vendor's current balance (remaining dues + extra/advance) along with
+ * their pending PRs sorted by createdAt ASC (FIFO order).
+ */
+const getVendorBalance = async (vendorId) => {
+  const vendor = await VENDOR_MODEL.findOne({ _id: vendorId, isDeleted: false })
+    .select("name mobile remainingPayment extraAmount")
+    .lean();
+  if (!vendor) throw { statusCode: 404, message: "Vendor not found", isOperational: true };
+
+  // Fetch pending PRs (FIFO order)
+  const pendingPRs = await PURCHASE_RECEIPT_MODEL.find({
+    vendorId,
+    paymentStatus: { $in: ["pending", "partialPaid"] },
+    isDeleted: false,
+  })
+    .select("prNumber grandTotal paidAmount remainingAmount paymentStatus receivedDate poId")
+    .populate("poId", "poNumber")
+    .sort({ createdAt: 1 })
+    .lean();
+
+  return {
+    vendor,
+    remainingPayment: vendor.remainingPayment || 0,
+    extraAmount: vendor.extraAmount || 0,
+    pendingPRs,
+    pendingPRCount: pendingPRs.length,
+  };
+};
+
+module.exports = {
+  getAllPOs, getPOById, createPO, updatePO, deletePO,
+  getAllPRs, getPRById, createPR,
+  getAllDisbursements, createDisbursement, getVendorBalance,
+};

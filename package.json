@@ -4,7 +4,7 @@
   "description": "Production-ready POS & Inventory Management Backend",
   "main": "index.js",
   "scripts": {
-    "server": "./local_node/node-v18.16.0-linux-x64/bin/node index.js",
+    "server": "node index.js",
     "dev": "nodemon index.js",
     "seed": "node seeds/seed.js"
   },

@@ -40,7 +40,25 @@ const createPurchaseReceiptSchema = Joi.object({
   items: Joi.array().items(prItemSchema).min(1).required(),
   discount: Joi.number().min(0).default(0),
   discountType: Joi.string().valid("flat", "percentage").default("flat"),
+  freightCharges: Joi.number().min(0).default(0),
   paidAmount: Joi.number().min(0).default(0),
+  appliedAdvance: Joi.number().min(0).optional().default(0),
+  paymentMethod: Joi.string()
+    .uppercase()
+    .valid("CASH", "CARD", "UPI", "BANK_TRANSFER")
+    .default("CASH"),
+  note: Joi.string().optional().allow(""),
+});
+
+const createDisbursementSchema = Joi.object({
+  vendorId: Joi.string().hex().length(24).required(),
+  amount: Joi.number().min(0.01).required(),
+  paymentMethod: Joi.string()
+    .uppercase()
+    .valid("CASH", "CARD", "UPI", "BANK_TRANSFER")
+    .required(),
+  paymentDate: Joi.date().optional(),
+  transactionReference: Joi.string().optional().allow(""),
   note: Joi.string().optional().allow(""),
 });
 
@@ -48,4 +66,5 @@ module.exports = {
   createPurchaseOrderSchema,
   updatePurchaseOrderSchema,
   createPurchaseReceiptSchema,
+  createDisbursementSchema,
 };

@@ -67,4 +67,24 @@ const getAllDisbursements = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
-module.exports = { getAllPOs, getPOById, createPO, updatePO, deletePO, getAllPRs, getPRById, createPR, getAllDisbursements };
+const createDisbursement = async (req, res, next) => {
+  try {
+    const result = await purchaseService.createDisbursement(req.body);
+    return successResponse(res, 201, "Disbursement created", result);
+  } catch (err) { next(err); }
+};
+
+// ─── Vendor Balance ────────────────────────────────────────────────────────────
+const getVendorBalance = async (req, res, next) => {
+  try {
+    const result = await purchaseService.getVendorBalance(req.params.vendorId);
+    return successResponse(res, 200, "Vendor balance fetched", result);
+  } catch (err) { next(err); }
+};
+
+module.exports = {
+  getAllPOs, getPOById, createPO, updatePO, deletePO,
+  getAllPRs, getPRById, createPR,
+  getAllDisbursements, createDisbursement,
+  getVendorBalance,
+};

@@ -3,7 +3,12 @@ const ctrl = require("../controllers/purchase_controller");
 const { authenticate } = require("../middlewares/auth.middleware");
 const { authorize } = require("../middlewares/role.middleware");
 const { validate } = require("../middlewares/validate.middleware");
-const { createPurchaseOrderSchema, updatePurchaseOrderSchema, createPurchaseReceiptSchema } = require("../validators/purchase.validator");
+const {
+  createPurchaseOrderSchema,
+  updatePurchaseOrderSchema,
+  createPurchaseReceiptSchema,
+  createDisbursementSchema,
+} = require("../validators/purchase.validator");
 
 // Purchase Orders
 const poRouter = express.Router();
@@ -25,5 +30,11 @@ prRouter.post("/", validate(createPurchaseReceiptSchema), ctrl.createPR);
 const disbursementRouter = express.Router();
 disbursementRouter.use(authenticate);
 disbursementRouter.get("/", ctrl.getAllDisbursements);
+disbursementRouter.post("/", validate(createDisbursementSchema), ctrl.createDisbursement);
 
-module.exports = { poRouter, prRouter, disbursementRouter };
+// Vendor Balance (used when opening PR create form to show vendor dues/advance)
+const vendorBalanceRouter = express.Router();
+vendorBalanceRouter.use(authenticate);
+vendorBalanceRouter.get("/:vendorId", ctrl.getVendorBalance);
+
+module.exports = { poRouter, prRouter, disbursementRouter, vendorBalanceRouter };
